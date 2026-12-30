@@ -36,6 +36,7 @@ TEMP_DIR = pathlib.Path(os.environ.get("TEMP_DOWNLOAD_DIR", "/tmp/archive_dl")).
 MAX_FILE_BYTES = int(os.environ.get("MAX_FILE_BYTES", str(10 * 1024 ** 3)))  # 10 GB default
 WORKER_URL = os.environ.get("WORKER_URL", "").strip().rstrip("/")
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "").strip()
+GITHUB_RUN_ID = os.environ.get("GITHUB_RUN_ID", "").strip()
 
 PROGRESS_INTERVAL = 2.5  # seconds between Telegram edits (avoids 429 flood)
 
@@ -188,10 +189,6 @@ class TelegramProgress:
             "parse_mode": "HTML",
             "disable_web_page_preview": True,
         }
-        if with_cancel:
-            payload["reply_markup"] = {
-                "inline_keyboard": [[{"text": "🛑 Cancel Task", "callback_data": "stop:latest"}]]
-            }
         data = self._post("sendMessage", payload)
         if data and data.get("ok"):
             self.message_id = data["result"]["message_id"]
@@ -215,10 +212,6 @@ class TelegramProgress:
             "parse_mode": "HTML",
             "disable_web_page_preview": True,
         }
-        if with_cancel:
-            payload["reply_markup"] = {
-                "inline_keyboard": [[{"text": "🛑 Cancel Task", "callback_data": "stop:latest"}]]
-            }
         res = self._post("editMessageText", payload)
         if res is not None:
             self._last_edit = now
@@ -410,7 +403,8 @@ def render_mltb_status(
         f"├ <b>In Mode</b> → <i>#archive ({esc(SELECTED_FORMAT)})</i>\n"
         f"├ <b>Out Mode</b> → <i>#rclone</i>\n"
         f"├ <b>Dest</b> → <code>{esc(remote_base)}</code>\n"
-        f"└ <b>Uploaded</b> → <i>{ok_count}/{total} ({fmt_bytes(done_bytes)})</i>\n\n"
+        f"├ <b>Uploaded</b> → <i>{ok_count}/{total} ({fmt_bytes(done_bytes)})</i>\n"
+        f"└ <b>Stop</b> → /c_{esc(GITHUB_RUN_ID) if GITHUB_RUN_ID else 'latest'}\n\n"
         f"<b>Bot Stats</b>\n"
         f"├ <b>CPU</b> → <i>{cpu_str}</i> | <b>F</b> → <i>{free_str}</i>\n"
         f"└ <b>RAM</b> → <i>{ram_str}</i> | <b>UP</b> → <i>{fmt_duration(uptime)}</i>"
