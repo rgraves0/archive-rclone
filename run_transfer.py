@@ -1,3 +1,4 @@
+import html
 import json
 import logging
 import os
@@ -36,7 +37,7 @@ MAX_FILE_BYTES = int(os.environ.get("MAX_FILE_BYTES", str(10 * 1024 ** 3)))  # 1
 WORKER_URL = os.environ.get("WORKER_URL", "").strip().rstrip("/")
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "").strip()
 
-PROGRESS_INTERVAL = 2.5  # seconds between Telegram message edits (avoids 429 flood)
+PROGRESS_INTERVAL = 2.5  # seconds between Telegram edits (avoids 429 flood)
 
 
 def validate_identifier(identifier: str) -> str:
@@ -74,9 +75,9 @@ def fmt_bytes(num_bytes: int | float) -> str:
     size = float(max(0, num_bytes))
     for unit in ("B", "KB", "MB", "GB", "TB"):
         if size < 1024 or unit == "TB":
-            return f"{size:.1f} {unit}" if unit != "B" else f"{int(size)} B"
+            return f"{size:.2f}{unit}" if unit != "B" else f"{int(size)}B"
         size /= 1024
-    return f"{size:.1f} TB"
+    return f"{size:.2f}TB"
 
 
 def fmt_duration(seconds: float) -> str:
@@ -84,25 +85,77 @@ def fmt_duration(seconds: float) -> str:
     m, s = divmod(secs, 60)
     h, m = divmod(m, 60)
     if h:
-        return f"{h}h {m}m {s}s"
+        return f"{h}h{m}m{s}s"
     if m:
-        return f"{m}m {s}s"
+        return f"{m}m{s}s"
     return f"{s}s"
 
 
-def make_bar(pct: float, width: int = 10) -> str:
+def make_bar(pct: float, width: int = 12) -> str:
     clamped = max(0.0, min(100.0, pct))
     filled = int(round((clamped / 100.0) * width))
-    return "🟩" * filled + "⬜" * (width - filled)
+    return "[" + "■" * filled + "□" * (width - filled) + "]"
 
 
-def short_name(name: str, limit: int = 42) -> str:
+def short_name(name: str, limit: int = 44) -> str:
     base = name.split("/")[-1] if "/" in name else name
     return base if len(base) <= limit else base[: limit - 3] + "..."
 
 
+def esc(val: str) -> str:
+    return html.escape(str(val), quote=False)
+
+
+def get_rclone_version() -> str:
+    rclone_bin = shutil.which("rclone")
+    if not rclone_bin:
+        return "rclone"
+    try:
+        out = subprocess.check_output([rclone_bin, "version"], text=True, timeout=5)
+        first = out.splitlines()[0].strip()
+        return first.replace("rclone ", "rclone ")
+    except Exception:
+        return "rclone"
+
+
+def get_runner_stats(target_dir: pathlib.Path) -> tuple[str, str, str]:
+    """Read RAM %, FREE disk, and CPU load without external packages."""
+    ram_pct = "n/a"
+    try:
+        info = {}
+        with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+            for line in fh:
+                parts = line.split()
+                if len(parts) >= 2:
+                    info[parts[0].rstrip(":")] = int(parts[1])
+        total = info.get("MemTotal", 0)
+        avail = info.get("MemAvailable", 0)
+        if total > 0:
+            ram_pct = f"{((total - avail) / total) * 100:.1f}%"
+    except Exception:
+        pass
+
+    free_disk = "n/a"
+    try:
+        du = shutil.disk_usage(target_dir if target_dir.exists() else "/")
+        pct = (du.free / du.total) * 100 if du.total else 0
+        free_disk = f"{fmt_bytes(du.free)} [{pct:.1f}%]"
+    except Exception:
+        pass
+
+    load_str = "n/a"
+    try:
+        load1 = os.getloadavg()[0]
+        cpus = os.cpu_count() or 1
+        load_str = f"{min(100.0, (load1 / cpus) * 100):.1f}%"
+    except Exception:
+        pass
+
+    return load_str, free_disk, ram_pct
+
+
 class TelegramProgress:
-    """Single editable Telegram status message with rate-limited updates."""
+    """Single editable MLTB-style HTML status message with rate-limited updates."""
 
     def __init__(self, bot_token: str, chat_id: str) -> None:
         self.bot_token = bot_token
@@ -128,40 +181,45 @@ class TelegramProgress:
             logger.warning("Telegram %s error: %s", method, exc)
             return None
 
-    def send(self, text: str) -> None:
-        clean = text[:4096]
-        data = self._post(
-            "sendMessage",
-            {
-                "chat_id": self.chat_id,
-                "text": clean,
-                "disable_web_page_preview": True,
-            },
-        )
+    def send(self, html_text: str, with_cancel: bool = False) -> None:
+        payload = {
+            "chat_id": self.chat_id,
+            "text": html_text[:4096],
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+        }
+        if with_cancel:
+            payload["reply_markup"] = {
+                "inline_keyboard": [[{"text": "🛑 Cancel Task", "callback_data": "stop:latest"}]]
+            }
+        data = self._post("sendMessage", payload)
         if data and data.get("ok"):
             self.message_id = data["result"]["message_id"]
             self._last_edit = time.monotonic()
-            self._last_text = clean
+            self._last_text = html_text[:4096]
 
-    def update(self, text: str, force: bool = False) -> None:
-        clean = text[:4096]
+    def update(self, html_text: str, force: bool = False, with_cancel: bool = True) -> None:
+        clean = html_text[:4096]
         if not self.message_id:
-            self.send(clean)
+            self.send(clean, with_cancel=with_cancel)
             return
         if clean == self._last_text:
             return
         now = time.monotonic()
         if not force and (now - self._last_edit) < PROGRESS_INTERVAL:
             return
-        res = self._post(
-            "editMessageText",
-            {
-                "chat_id": self.chat_id,
-                "message_id": self.message_id,
-                "text": clean,
-                "disable_web_page_preview": True,
-            },
-        )
+        payload = {
+            "chat_id": self.chat_id,
+            "message_id": self.message_id,
+            "text": clean,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+        }
+        if with_cancel:
+            payload["reply_markup"] = {
+                "inline_keyboard": [[{"text": "🛑 Cancel Task", "callback_data": "stop:latest"}]]
+            }
+        res = self._post("editMessageText", payload)
         if res is not None:
             self._last_edit = now
             self._last_text = clean
@@ -255,6 +313,7 @@ def stream_download(
 
         dest.parent.mkdir(parents=True, exist_ok=True)
         written = 0
+        start_ts = time.monotonic()
         with open(dest, "wb") as fh:
             for chunk in resp.iter_content(chunk_size=1024 * 1024):
                 if not chunk:
@@ -268,7 +327,9 @@ def stream_download(
                     )
                 fh.write(chunk)
                 if on_progress:
-                    on_progress(written, total_bytes)
+                    dt = max(0.001, time.monotonic() - start_ts)
+                    speed = written / dt
+                    on_progress(written, total_bytes, speed, dt)
         return written
 
 
@@ -302,39 +363,57 @@ def rclone_copyto(local_path: pathlib.Path, remote_dest: str, config_path: str) 
         raise RuntimeError(f"rclone failed: {(result.stderr or result.stdout).strip()[:1000]}")
 
 
-def render_progress(
-    stage_emoji: str,
-    stage_label: str,
-    ident: str,
-    fmt: str,
+def render_mltb_status(
     idx: int,
     total: int,
     ok_count: int,
     filename: str,
+    status_label: str,
+    engine_str: str,
     remote_base: str,
-    elapsed: float,
+    uptime: float,
+    target_dir: pathlib.Path,
     file_done: int = 0,
     file_total: int = 0,
+    speed: float = 0.0,
+    file_elapsed: float = 0.0,
     done_bytes: int = 0,
 ) -> str:
-    overall_pct = (ok_count / total) * 100.0 if total else 0.0
     if file_total > 0:
-        file_pct = (file_done / file_total) * 100.0
-        file_line = f"📦 {fmt_bytes(file_done)} / {fmt_bytes(file_total)} ({file_pct:.0f}%)"
+        file_pct = min(100.0, (file_done / file_total) * 100.0)
+        processed = f"<i>{fmt_bytes(file_done)} of {fmt_bytes(file_total)}</i>"
     elif file_done > 0:
-        file_line = f"📦 {fmt_bytes(file_done)}"
+        file_pct = 0.0
+        processed = f"<i>{fmt_bytes(file_done)}</i>"
     else:
-        file_line = "⏳ Preparing..."
+        file_pct = 0.0
+        processed = "<i>Preparing...</i>"
+
+    if speed > 0 and file_total > file_done:
+        eta = (file_total - file_done) / speed
+        time_line = f"<i>{fmt_duration(file_elapsed)} of {fmt_duration(file_elapsed + eta)} (ETA: {fmt_duration(eta)})</i>"
+    else:
+        time_line = f"<i>{fmt_duration(file_elapsed)}</i>"
+
+    speed_str = f"<i>{fmt_bytes(speed)}/s</i>" if speed > 0 else "<i>--</i>"
+    cpu_str, free_str, ram_str = get_runner_stats(target_dir)
 
     return (
-        f"{stage_emoji} {stage_label} [{idx}/{total}]\n"
-        f"{make_bar(overall_pct)} {overall_pct:.0f}%\n\n"
-        f"📁 Item: {ident}\n"
-        f"🎵 Format: {fmt}\n"
-        f"📄 File: {short_name(filename)}\n"
-        f"{file_line}\n"
-        f"☁️ Dest: {remote_base}\n"
-        f"⏱ Elapsed: {fmt_duration(elapsed)} | Total: {fmt_bytes(done_bytes)}"
+        f"<b>{idx}.</b> <i>{esc(short_name(filename))}</i>\n\n"
+        f"<b>Item</b> → <code>{esc(IDENT)}</code> ({idx}/{total})\n"
+        f"├ <code>{make_bar(file_pct)}</code> <i>{file_pct:.2f}%</i>\n"
+        f"├ <b>Processed</b> → {processed}\n"
+        f"├ <b>Status</b> → <b>{esc(status_label)}</b>\n"
+        f"├ <b>Speed</b> → {speed_str}\n"
+        f"├ <b>Time</b> → {time_line}\n"
+        f"├ <b>Engine</b> → <i>{esc(engine_str)}</i>\n"
+        f"├ <b>In Mode</b> → <i>#archive ({esc(SELECTED_FORMAT)})</i>\n"
+        f"├ <b>Out Mode</b> → <i>#rclone</i>\n"
+        f"├ <b>Dest</b> → <code>{esc(remote_base)}</code>\n"
+        f"└ <b>Uploaded</b> → <i>{ok_count}/{total} ({fmt_bytes(done_bytes)})</i>\n\n"
+        f"<b>Bot Stats</b>\n"
+        f"├ <b>CPU</b> → <i>{cpu_str}</i> | <b>F</b> → <i>{free_str}</i>\n"
+        f"└ <b>RAM</b> → <i>{ram_str}</i> | <b>UP</b> → <i>{fmt_duration(uptime)}</i>"
     )
 
 
@@ -347,26 +426,27 @@ def main() -> int:
         validate_remote(REMOTE)
     except ValueError as exc:
         logger.error("Invalid input: %s", exc)
-        tg.send(f"❌ Transfer aborted: {exc}")
+        tg.send(f"<b>Transfer aborted:</b> <code>{esc(str(exc))}</code>")
         return 1
 
     if not pathlib.Path(RCLONE_CONFIG_PATH).is_file():
         msg = f"rclone config not found at {RCLONE_CONFIG_PATH}"
         logger.error(msg)
-        tg.send(f"❌ {msg}")
+        tg.send(f"<b>Error:</b> <code>{esc(msg)}</code>")
         return 1
 
+    engine_str = get_rclone_version()
     logger.info("Fetching metadata for %s (format=%s)", IDENT, SELECTED_FORMAT)
     try:
         meta = fetch_metadata(IDENT)
         files = list_files(meta, SELECTED_FORMAT)
     except Exception as exc:
         logger.exception("Metadata fetch failed")
-        tg.send(f"❌ Failed to fetch metadata for {IDENT}: {exc}")
+        tg.send(f"<b>Metadata Error:</b> <code>{esc(str(exc))}</code>")
         return 1
 
     if not files:
-        tg.send(f"⚠️ No matching files found for {IDENT} ({SELECTED_FORMAT}).")
+        tg.send(f"No matching files found for <code>{esc(IDENT)}</code> ({esc(SELECTED_FORMAT)}).")
         return 0
 
     total = len(files)
@@ -375,12 +455,12 @@ def main() -> int:
     remote_base = f"{REMOTE}:Archive/{IDENT}"
 
     tg.send(
-        f"🚀 Starting transfer...\n"
-        f"{make_bar(0)} 0%\n\n"
-        f"📁 Item: {IDENT}\n"
-        f"🎵 Format: {SELECTED_FORMAT}\n"
-        f"📊 Files: {total}\n"
-        f"☁️ Dest: {remote_base}"
+        f"<b>Starting Transfer...</b>\n"
+        f"├ <b>Item</b> → <code>{esc(IDENT)}</code>\n"
+        f"├ <b>Format</b> → <i>{esc(SELECTED_FORMAT)}</i>\n"
+        f"├ <b>Files</b> → <i>{total}</i>\n"
+        f"└ <b>Dest</b> → <code>{esc(remote_base)}</code>",
+        with_cancel=True,
     )
 
     ok_count = 0
@@ -405,65 +485,68 @@ def main() -> int:
             for attempt in range(1, 4):
                 try:
                     logger.info("[%d/%d] Downloading %s (attempt %d/3)", idx, total, filename, attempt)
+                    status_lbl = "Download" if attempt == 1 else f"Retry ({attempt}/3)"
 
-                    def on_dl_progress(written: int, f_total: int) -> None:
+                    def on_dl_progress(written: int, f_total: int, speed: float, dt: float) -> None:
                         tg.update(
-                            render_progress(
-                                stage_emoji="⬇️",
-                                stage_label="Downloading" if attempt == 1 else f"Retrying ({attempt}/3)",
-                                ident=IDENT,
-                                fmt=SELECTED_FORMAT,
+                            render_mltb_status(
                                 idx=idx,
                                 total=total,
                                 ok_count=ok_count,
                                 filename=filename,
+                                status_label=status_lbl,
+                                engine_str=engine_str,
                                 remote_base=remote_base,
-                                elapsed=time.monotonic() - started_at,
+                                uptime=time.monotonic() - started_at,
+                                target_dir=target_dir,
                                 file_done=written,
                                 file_total=f_total or file_info["size"],
+                                speed=speed,
+                                file_elapsed=dt,
                                 done_bytes=total_uploaded_bytes,
-                            )
+                            ),
+                            with_cancel=True,
                         )
 
                     tg.update(
-                        render_progress(
-                            stage_emoji="⬇️",
-                            stage_label="Downloading" if attempt == 1 else f"Retrying ({attempt}/3)",
-                            ident=IDENT,
-                            fmt=SELECTED_FORMAT,
+                        render_mltb_status(
                             idx=idx,
                             total=total,
                             ok_count=ok_count,
                             filename=filename,
+                            status_label=status_lbl,
+                            engine_str=engine_str,
                             remote_base=remote_base,
-                            elapsed=time.monotonic() - started_at,
+                            uptime=time.monotonic() - started_at,
+                            target_dir=target_dir,
                             file_done=0,
                             file_total=file_info["size"],
                             done_bytes=total_uploaded_bytes,
                         ),
                         force=True,
+                        with_cancel=True,
                     )
 
                     downloaded_bytes = stream_download(url, local_path, on_progress=on_dl_progress)
 
                     logger.info("[%d/%d] Uploading -> %s", idx, total, remote_dest)
                     tg.update(
-                        render_progress(
-                            stage_emoji="☁️",
-                            stage_label="Uploading to Drive",
-                            ident=IDENT,
-                            fmt=SELECTED_FORMAT,
+                        render_mltb_status(
                             idx=idx,
                             total=total,
                             ok_count=ok_count,
                             filename=filename,
+                            status_label="Upload",
+                            engine_str=engine_str,
                             remote_base=remote_base,
-                            elapsed=time.monotonic() - started_at,
+                            uptime=time.monotonic() - started_at,
+                            target_dir=target_dir,
                             file_done=downloaded_bytes,
                             file_total=downloaded_bytes,
                             done_bytes=total_uploaded_bytes,
                         ),
                         force=True,
+                        with_cancel=True,
                     )
 
                     rclone_copyto(local_path, remote_dest, RCLONE_CONFIG_PATH)
@@ -487,23 +570,24 @@ def main() -> int:
 
     pct_done = (ok_count / total) * 100.0 if total else 100.0
     elapsed_str = fmt_duration(time.monotonic() - started_at)
-    header = "✅ Done!" if not failed else "⚠️ Finished with errors"
+    title = "Done" if not failed else "Finished with errors"
     summary = (
-        f"{header} {ok_count}/{total} files uploaded\n"
-        f"{make_bar(pct_done)} {pct_done:.0f}%\n\n"
-        f"📁 Item: {IDENT}\n"
-        f"🎵 Format: {SELECTED_FORMAT}\n"
-        f"📦 Uploaded: {fmt_bytes(total_uploaded_bytes)}\n"
-        f"⏱ Duration: {elapsed_str}\n"
-        f"☁️ Dest: {remote_base}"
+        f"<b>{title} — {ok_count}/{total} files</b>\n"
+        f"├ <code>{make_bar(pct_done)}</code> <i>{pct_done:.2f}%</i>\n"
+        f"├ <b>Item</b> → <code>{esc(IDENT)}</code>\n"
+        f"├ <b>Format</b> → <i>{esc(SELECTED_FORMAT)}</i>\n"
+        f"├ <b>Uploaded</b> → <i>{fmt_bytes(total_uploaded_bytes)}</i>\n"
+        f"├ <b>Elapsed</b> → <i>{elapsed_str}</i>\n"
+        f"├ <b>Engine</b> → <i>{esc(engine_str)}</i>\n"
+        f"└ <b>Dest</b> → <code>{esc(remote_base)}</code>"
     )
     if failed:
-        preview = "\n".join(f"• {item}" for item in failed[:10])
+        preview = "\n".join(f"• <code>{esc(item)}</code>" for item in failed[:10])
         more = f"\n...and {len(failed) - 10} more" if len(failed) > 10 else ""
-        summary += f"\n\n❌ Failed ({len(failed)}):\n{preview}{more}"
+        summary += f"\n\n<b>Failed ({len(failed)}):</b>\n{preview}{more}"
 
     logger.info("Summary: %s", json.dumps({"ok": ok_count, "total": total, "failed": len(failed)}))
-    tg.update(summary, force=True)
+    tg.update(summary, force=True, with_cancel=False)
     notify_worker_done("done" if not failed else "failed")
     return 0 if not failed else 2
 
