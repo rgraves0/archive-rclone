@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 # ── Configuration (from GitHub Actions env / secrets) ─────────────────────────
 ARCHIVE_METADATA_URL = "https://archive.org/metadata/{identifier}"
 IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9._\-]{1,256}$")
-REMOTE_NAME_RE = re.compile(r"^[A-Za-z0-9_\-]{1,64}$")
+REMOTE_NAME_RE = re.compile(r"^[A-Za-z0-9._\-]{1,64}$")
 ALLOWED_SOURCES = {"original", "derivative", "metadata"}
 ALLOWED_HOST = "archive.org"
 MAX_REDIRECTS = 5
