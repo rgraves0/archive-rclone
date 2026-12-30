@@ -26,6 +26,7 @@ on:
 
 permissions:
   contents: read
+  actions: write
 
 concurrency:
   group: archive-${{ github.event.client_payload.identifier || github.event.inputs.identifier || github.run_id }}
@@ -84,3 +85,16 @@ jobs:
         run: |
           rm -f /tmp/rclone.conf
           rm -rf /tmp/archive_dl
+
+      - name: Delete previous completed workflow runs
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CURRENT_RUN_ID: ${{ github.run_id }}
+        run: |
+          OLD_IDS=$(gh api "repos/${{ github.repository }}/actions/runs?per_page=100" \
+            --jq ".workflow_runs[] | select(.status == \"completed\" and (.id | tostring) != \"$CURRENT_RUN_ID\") | .id")
+          for id in $OLD_IDS; do
+            echo "Deleting old run #$id"
+            gh api -X DELETE "repos/${{ github.repository }}/actions/runs/$id" || true
+          done
