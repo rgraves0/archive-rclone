@@ -15,7 +15,7 @@ on:
         default: "ALL"
         type: string
       remote:
-        description: "rclone remote name (e.g. onedrive)"
+        description: "rclone remote name (e.g. thazaw.dev)"
         required: true
         type: string
       chat_id:
@@ -62,7 +62,7 @@ jobs:
             echo "::error::Missing repository secret RCLONE_CONF_B64"
             exit 1
           fi
-          printf '%s' "$RCLONE_CONF_B64" | base64 --decode > /tmp/rclone.conf
+          printf '%s' "$RCLONE_CONF_B64" | base64 --decode | tr -d '\r' > /tmp/rclone.conf
           chmod 600 /tmp/rclone.conf
 
       - name: Run archive transfer
@@ -72,6 +72,8 @@ jobs:
           RCLONE_REMOTE: ${{ github.event.client_payload.remote || github.event.inputs.remote }}
           CHAT_ID: ${{ github.event.client_payload.chat_id || github.event.inputs.chat_id || '' }}
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          WORKER_URL: ${{ secrets.WORKER_URL }}
+          WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
           RCLONE_CONFIG_PATH: /tmp/rclone.conf
           TEMP_DOWNLOAD_DIR: /tmp/archive_dl
           MAX_FILE_BYTES: "10737418240"
