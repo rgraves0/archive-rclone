@@ -1,0 +1,84 @@
+name: Archive to Rclone
+
+on:
+  repository_dispatch:
+    types: [archive-transfer]
+  workflow_dispatch:
+    inputs:
+      identifier:
+        description: "archive.org identifier (e.g. my-item-id)"
+        required: true
+        type: string
+      format:
+        description: "File format or ALL"
+        required: false
+        default: "ALL"
+        type: string
+      remote:
+        description: "rclone remote name (e.g. onedrive)"
+        required: true
+        type: string
+      chat_id:
+        description: "Telegram chat_id for status notifications (optional)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: archive-${{ github.event.client_payload.identifier || github.event.inputs.identifier || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  transfer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Python dependencies
+        run: pip install --no-cache-dir requests
+
+      - name: Install rclone
+        run: |
+          sudo -v
+          curl -fsSL https://rclone.org/install.sh | sudo bash
+          rclone version
+
+      - name: Write rclone config from secret
+        env:
+          RCLONE_CONF_B64: ${{ secrets.RCLONE_CONF_B64 }}
+        run: |
+          if [ -z "$RCLONE_CONF_B64" ]; then
+            echo "::error::Missing repository secret RCLONE_CONF_B64"
+            exit 1
+          fi
+          printf '%s' "$RCLONE_CONF_B64" | base64 --decode > /tmp/rclone.conf
+          chmod 600 /tmp/rclone.conf
+
+      - name: Run archive transfer
+        env:
+          ARCHIVE_IDENTIFIER: ${{ github.event.client_payload.identifier || github.event.inputs.identifier }}
+          SELECTED_FORMAT: ${{ github.event.client_payload.format || github.event.inputs.format || 'ALL' }}
+          RCLONE_REMOTE: ${{ github.event.client_payload.remote || github.event.inputs.remote }}
+          CHAT_ID: ${{ github.event.client_payload.chat_id || github.event.inputs.chat_id || '' }}
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          RCLONE_CONFIG_PATH: /tmp/rclone.conf
+          TEMP_DOWNLOAD_DIR: /tmp/archive_dl
+          MAX_FILE_BYTES: "10737418240"
+        run: python run_transfer.py
+
+      - name: Cleanup secrets and temp files
+        if: always()
+        run: |
+          rm -f /tmp/rclone.conf
+          rm -rf /tmp/archive_dl
