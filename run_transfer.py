@@ -114,9 +114,33 @@ def get_rclone_version() -> str:
     try:
         out = subprocess.check_output([rclone_bin, "version"], text=True, timeout=5)
         first = out.splitlines()[0].strip()
-        return first.replace("rclone ", "rclone ")
+        return first
     except Exception:
         return "rclone"
+
+
+def get_rclone_link(remote_path: str, config_path: str) -> str | None:
+    """Fetch shareable Google Drive folder link via `rclone link`."""
+    rclone_bin = shutil.which("rclone")
+    if not rclone_bin:
+        return None
+    try:
+        result = subprocess.run(
+            [rclone_bin, "link", remote_path, "--config", config_path],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=30,
+            shell=False,
+        )
+        if result.returncode == 0:
+            link = result.stdout.strip().splitlines()[-1].strip()
+            if link.startswith("http://") or link.startswith("https://"):
+                return link
+        logger.warning("rclone link failed: %s", (result.stderr or result.stdout).strip())
+    except Exception as exc:
+        logger.warning("rclone link error: %s", exc)
+    return None
 
 
 def get_runner_stats(target_dir: pathlib.Path) -> tuple[str, str, str]:
@@ -182,36 +206,51 @@ class TelegramProgress:
             logger.warning("Telegram %s error: %s", method, exc)
             return None
 
-    def send(self, html_text: str, with_cancel: bool = False) -> None:
-        payload = {
+    def send(
+        self,
+        html_text: str,
+        with_cancel: bool = False,
+        reply_markup: dict | None = None,
+    ) -> None:
+        payload: dict = {
             "chat_id": self.chat_id,
             "text": html_text[:4096],
             "parse_mode": "HTML",
             "disable_web_page_preview": True,
         }
+        if reply_markup:
+            payload["reply_markup"] = reply_markup
         data = self._post("sendMessage", payload)
         if data and data.get("ok"):
             self.message_id = data["result"]["message_id"]
             self._last_edit = time.monotonic()
             self._last_text = html_text[:4096]
 
-    def update(self, html_text: str, force: bool = False, with_cancel: bool = True) -> None:
+    def update(
+        self,
+        html_text: str,
+        force: bool = False,
+        with_cancel: bool = True,
+        reply_markup: dict | None = None,
+    ) -> None:
         clean = html_text[:4096]
         if not self.message_id:
-            self.send(clean, with_cancel=with_cancel)
+            self.send(clean, with_cancel=with_cancel, reply_markup=reply_markup)
             return
-        if clean == self._last_text:
+        if clean == self._last_text and reply_markup is None:
             return
         now = time.monotonic()
         if not force and (now - self._last_edit) < PROGRESS_INTERVAL:
             return
-        payload = {
+        payload: dict = {
             "chat_id": self.chat_id,
             "message_id": self.message_id,
             "text": clean,
             "parse_mode": "HTML",
             "disable_web_page_preview": True,
         }
+        if reply_markup:
+            payload["reply_markup"] = reply_markup
         res = self._post("editMessageText", payload)
         if res is not None:
             self._last_edit = now
@@ -562,26 +601,53 @@ def main() -> int:
     finally:
         shutil.rmtree(target_dir, ignore_errors=True)
 
-    pct_done = (ok_count / total) * 100.0 if total else 100.0
     elapsed_str = fmt_duration(time.monotonic() - started_at)
-    title = "Done" if not failed else "Finished with errors"
-    summary = (
-        f"<b>{title} — {ok_count}/{total} files</b>\n"
-        f"├ <code>{make_bar(pct_done)}</code> <i>{pct_done:.2f}%</i>\n"
-        f"├ <b>Item</b> → <code>{esc(IDENT)}</code>\n"
-        f"├ <b>Format</b> → <i>{esc(SELECTED_FORMAT)}</i>\n"
-        f"├ <b>Uploaded</b> → <i>{fmt_bytes(total_uploaded_bytes)}</i>\n"
-        f"├ <b>Elapsed</b> → <i>{elapsed_str}</i>\n"
-        f"├ <b>Engine</b> → <i>{esc(engine_str)}</i>\n"
-        f"└ <b>Dest</b> → <code>{esc(remote_base)}</code>"
+    drive_link = get_rclone_link(remote_base, RCLONE_CONFIG_PATH) if ok_count > 0 else None
+
+    subfolders = len({pathlib.PurePosixPath(f["name"]).parent.as_posix() for f in files if "/" in f["name"]})
+    fmt_tag = re.sub(r"[^A-Za-z0-9_]", "", SELECTED_FORMAT) or "ALL"
+
+    action_note = (
+        f"Uploaded {ok_count}/{total} files to Google Drive"
+        if not failed
+        else f"Finished with errors ({ok_count}/{total} uploaded)"
     )
+
+    summary_lines = [
+        f"<i>{esc(IDENT)}</i>",
+        "┃",
+        f"┠ <b>Task Size</b> → {fmt_bytes(total_uploaded_bytes)}",
+        f"┠ <b>Time Taken</b> → {elapsed_str}",
+        f"┠ <b>In Mode</b> → #Archive (#{esc(fmt_tag)})",
+        f"┠ <b>Out Mode</b> → #RClone",
+        f"┠ <b>Engine</b> → <i>{esc(engine_str)}</i>",
+        "┃",
+        "┠ <b>Type</b> → Folder",
+        f"┠ <b>SubFolders</b> → {subfolders}",
+        f"┠ <b>Files</b> → {ok_count}/{total}",
+        "┃",
+        "┖ <b>Task By</b> → @rgraves",
+        "",
+        "〒 <b><u>Action Performed :</u></b>",
+        f"<blockquote>{esc(action_note)}</blockquote>",
+    ]
+    summary = "\n".join(summary_lines)
+
     if failed:
         preview = "\n".join(f"• <code>{esc(item)}</code>" for item in failed[:10])
         more = f"\n...and {len(failed) - 10} more" if len(failed) > 10 else ""
         summary += f"\n\n<b>Failed ({len(failed)}):</b>\n{preview}{more}"
 
-    logger.info("Summary: %s", json.dumps({"ok": ok_count, "total": total, "failed": len(failed)}))
-    tg.update(summary, force=True, with_cancel=False)
+    reply_markup = None
+    if drive_link:
+        reply_markup = {
+            "inline_keyboard": [
+                [{"text": "☁️ Cloud Link", "url": drive_link}]
+            ]
+        }
+
+    logger.info("Summary: %s", json.dumps({"ok": ok_count, "total": total, "failed": len(failed), "link": drive_link}))
+    tg.update(summary, force=True, with_cancel=False, reply_markup=reply_markup)
     notify_worker_done("done" if not failed else "failed")
     return 0 if not failed else 2
 
